@@ -5958,3 +5958,86 @@ fn list_plans_includes_inactive_plans_with_their_flag() {
     assert!(!rows.get(0).unwrap().active);
     assert!(rows.get(1).unwrap().active);
 }
+
+// ---------------------------------------------------------------------------
+// Pre-charge notice window (#437)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pre_charge_notice_defaults_to_off() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    assert_eq!(client.pre_charge_notice_ledgers(&id), 0);
+    assert_eq!(
+        client.try_pre_charge_notice_ledgers(&999),
+        Err(Ok(Error::PlanNotFound))
+    );
+}
+
+#[test]
+fn set_plan_pre_charge_notice_stores_the_window_and_emits_an_event() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    client.set_plan_pre_charge_notice(&merchant, &id, &17_280);
+    assert_eq!(
+        event_names_since(&env, 0),
+        std::vec!["plan_pre_charge_notice_set"]
+    );
+    assert_eq!(
+        event_field_u32(&env, "pre_charge_notice_ledgers"),
+        Some(17_280)
+    );
+    assert_eq!(client.pre_charge_notice_ledgers(&id), 17_280);
+
+    // Zero turns notices off again.
+    client.set_plan_pre_charge_notice(&merchant, &id, &0);
+    assert_eq!(client.pre_charge_notice_ledgers(&id), 0);
+}
+
+#[test]
+fn pre_charge_notice_is_capped() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    client.set_plan_pre_charge_notice(&merchant, &id, &MAX_PRE_CHARGE_NOTICE_LEDGERS);
+    assert_eq!(
+        client.try_set_plan_pre_charge_notice(&merchant, &id, &(MAX_PRE_CHARGE_NOTICE_LEDGERS + 1)),
+        Err(Ok(Error::PreChargeNoticeTooLong))
+    );
+    assert_eq!(
+        client.pre_charge_notice_ledgers(&id),
+        MAX_PRE_CHARGE_NOTICE_LEDGERS
+    );
+}
+
+#[test]
+fn only_the_plan_owner_can_set_the_pre_charge_notice() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let other = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    assert_eq!(
+        client.try_set_plan_pre_charge_notice(&other, &id, &100),
+        Err(Ok(Error::NotPlanOwner))
+    );
+    assert_eq!(
+        client.try_set_plan_pre_charge_notice(&merchant, &999, &100),
+        Err(Ok(Error::PlanNotFound))
+    );
+    env.set_auths(&[]);
+    assert!(client
+        .try_set_plan_pre_charge_notice(&merchant, &id, &100)
+        .is_err());
+    env.mock_all_auths();
+    assert_eq!(client.pre_charge_notice_ledgers(&id), 0);
+}

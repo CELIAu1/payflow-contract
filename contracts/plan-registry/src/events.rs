@@ -183,6 +183,21 @@ pub struct PlanCategoriesSet {
     pub categories: Vec<String>,
 }
 
+/// Emitted when a merchant changes how many ledgers before a charge falls due
+/// subscribers on the plan may be notified (#437). 0 turns notices off.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanPreChargeNoticeSet {
+    /// Merchant that owns the plan.
+    #[topic]
+    pub merchant: Address,
+    /// Plan whose notice window changed.
+    #[topic]
+    pub plan_id: u64,
+    /// New notice window in ledgers (about 5 seconds each).
+    pub pre_charge_notice_ledgers: u32,
+}
+
 /// Emitted when a plan's minimum commitment is changed.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]

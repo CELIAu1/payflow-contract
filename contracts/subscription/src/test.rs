@@ -11953,3 +11953,282 @@ fn report_usage_can_be_reported_again_after_charge() {
     w.sub.report_usage(&w.merchant, &id, &6_000i128);
     assert_eq!(w.sub.pending_usage(&id), 6_000);
 }
+
+// ---------------------------------------------------------------------------
+// Pre-charge notice: ChargeUpcoming (#437)
+// ---------------------------------------------------------------------------
+
+/// One day of ledgers at `SECONDS_PER_LEDGER` seconds each.
+const NOTICE_LEDGERS: u32 = 17_280;
+const NOTICE_SECS: u64 = NOTICE_LEDGERS as u64 * SECONDS_PER_LEDGER;
+
+/// A subscribed mandate on a plan with a one-day notice window, with its
+/// first (immediately due) charge settled so the next one is a month away.
+fn noticed_mandate(w: &World) -> (u64, u64, Address) {
+    let plan_id = w.plan();
+    w.registry
+        .set_plan_pre_charge_notice(&w.merchant, &plan_id, &NOTICE_LEDGERS);
+    let user = w.subscriber(100_000);
+    let id = w
+        .sub
+        .subscribe(&user, &plan_id, &w.token, &0, &0, &None::<Address>);
+    w.sub.charge(&w.keeper, &id);
+    (plan_id, id, user)
+}
+
+/// Read one field of the most recent `charge_upcoming` event's data map.
+fn charge_upcoming_field(env: &Env, field: &str) -> Option<ScVal> {
+    let mut found = None;
+    for event in env.events().all().events() {
+        let ContractEventBody::V0(body) = &event.body;
+        let Some(ScVal::Symbol(ScSymbol(name))) = body.topics.first() else {
+            continue;
+        };
+        if name.to_utf8_string_lossy() != "charge_upcoming" {
+            continue;
+        }
+        let ScVal::Map(Some(ScMap(entries))) = &body.data else {
+            continue;
+        };
+        for entry in entries {
+            if let ScVal::Symbol(ScSymbol(key)) = &entry.key {
+                if key.to_utf8_string_lossy() == field {
+                    found = Some(entry.val.clone());
+                }
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn notice_is_off_unless_the_plan_configures_it() {
+    let w = world();
+    let plan_id = w.plan();
+    let user = w.subscriber(100_000);
+    let id = w
+        .sub
+        .subscribe(&user, &plan_id, &w.token, &0, &0, &None::<Address>);
+    w.sub.charge(&w.keeper, &id);
+    w.advance(MONTH - 60);
+
+    assert_eq!(w.registry.pre_charge_notice_ledgers(&plan_id), 0);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeDisabled))
+    );
+    assert!(!w.sub.can_notify_upcoming_charge(&id));
+}
+
+#[test]
+fn notice_opens_n_ledgers_before_the_charge_and_emits_charge_upcoming() {
+    let w = world();
+    let (plan_id, id, user) = noticed_mandate(&w);
+    let due = w.sub.get_mandate(&id).next_charge;
+
+    // One second before the window opens: too early.
+    w.env.ledger().set_timestamp(due - NOTICE_SECS - 1);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeTooEarly))
+    );
+    assert!(!w.sub.can_notify_upcoming_charge(&id));
+
+    // The window opens exactly N ledgers' worth of seconds before the charge.
+    w.env.ledger().set_timestamp(due - NOTICE_SECS);
+    assert!(w.sub.can_notify_upcoming_charge(&id));
+    assert_eq!(w.sub.notify_upcoming_charge(&id), due);
+
+    let event = event_by_topic(&w.env, "charge_upcoming").expect("charge_upcoming emitted");
+    assert_eq!(event.topics[1], ScVal::U64(id));
+    assert_eq!(event.topics[2], ScVal::from(w.merchant.clone()));
+    assert_eq!(event.topics[3], ScVal::from(user));
+    assert_eq!(
+        charge_upcoming_field(&w.env, "plan_id"),
+        Some(ScVal::U64(plan_id))
+    );
+    assert_eq!(
+        charge_upcoming_field(&w.env, "due_at"),
+        Some(ScVal::U64(due))
+    );
+    assert_eq!(
+        charge_upcoming_field(&w.env, "notice_ledgers"),
+        Some(ScVal::U32(NOTICE_LEDGERS))
+    );
+    assert_eq!(
+        charge_upcoming_field(&w.env, "token"),
+        Some(ScVal::from(w.token.clone()))
+    );
+    assert_eq!(last_event_field_i128(&w.env, "amount"), Some(PRICE));
+}
+
+#[test]
+fn each_billing_cycle_is_announced_once() {
+    let w = world();
+    let (_, id, _) = noticed_mandate(&w);
+    let due = w.sub.get_mandate(&id).next_charge;
+
+    w.env.ledger().set_timestamp(due - 60);
+    w.sub.notify_upcoming_charge(&id);
+    assert!(!w.sub.can_notify_upcoming_charge(&id));
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeAlreadySent))
+    );
+
+    // Once due, the charge is no longer "upcoming"...
+    w.env.ledger().set_timestamp(due);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeAlreadyDue))
+    );
+    // ...and settling it opens the next cycle's notice.
+    w.sub.charge(&w.keeper, &id);
+    let next_due = w.sub.get_mandate(&id).next_charge;
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeTooEarly))
+    );
+    w.env.ledger().set_timestamp(next_due - 60);
+    assert_eq!(w.sub.notify_upcoming_charge(&id), next_due);
+}
+
+#[test]
+fn a_charge_that_is_already_due_is_not_announced() {
+    let w = world();
+    let plan_id = w.plan();
+    w.registry
+        .set_plan_pre_charge_notice(&w.merchant, &plan_id, &NOTICE_LEDGERS);
+    let user = w.subscriber(100_000);
+    // The first charge is due at sign-up.
+    let id = w
+        .sub
+        .subscribe(&user, &plan_id, &w.token, &0, &0, &None::<Address>);
+
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeAlreadyDue))
+    );
+}
+
+#[test]
+fn notify_upcoming_charge_is_permissionless() {
+    let w = world();
+    let (_, id, _) = noticed_mandate(&w);
+    let due = w.sub.get_mandate(&id).next_charge;
+    w.env.ledger().set_timestamp(due - 60);
+
+    // No signature at all: any keeper or indexer may trigger the notice.
+    w.env.set_auths(&[]);
+    assert_eq!(w.sub.notify_upcoming_charge(&id), due);
+}
+
+#[test]
+fn the_notice_window_follows_the_plans_current_setting() {
+    let w = world();
+    let (plan_id, id, _) = noticed_mandate(&w);
+    let due = w.sub.get_mandate(&id).next_charge;
+    w.env.ledger().set_timestamp(due - 2 * NOTICE_SECS);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeTooEarly))
+    );
+
+    // Widening the plan's window applies to the open mandate's next notice.
+    w.registry
+        .set_plan_pre_charge_notice(&w.merchant, &plan_id, &(2 * NOTICE_LEDGERS));
+    assert_eq!(w.sub.notify_upcoming_charge(&id), due);
+
+    // Turning notices off stops them.
+    w.registry
+        .set_plan_pre_charge_notice(&w.merchant, &plan_id, &0);
+    w.env.ledger().set_timestamp(due);
+    w.sub.charge(&w.keeper, &id);
+    let next_due = w.sub.get_mandate(&id).next_charge;
+    w.env.ledger().set_timestamp(next_due - 60);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeDisabled))
+    );
+}
+
+#[test]
+fn inactive_or_capped_mandates_are_not_announced() {
+    let w = world();
+    let (plan_id, cancelled, user) = noticed_mandate(&w);
+    w.sub.cancel(&user, &cancelled);
+
+    let paused = w
+        .sub
+        .subscribe(&user, &plan_id, &w.token, &0, &0, &None::<Address>);
+    w.sub.charge(&w.keeper, &paused);
+    w.sub.set_paused(&user, &paused, &true);
+
+    let capped = w
+        .sub
+        .subscribe(&user, &plan_id, &w.token, &1, &0, &None::<Address>);
+    w.sub.charge(&w.keeper, &capped);
+
+    w.advance(MONTH - 60);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&cancelled),
+        Err(Ok(Error::MandateNotActive))
+    );
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&paused),
+        Err(Ok(Error::MandateNotActive))
+    );
+    // Completed on its single charge.
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&capped),
+        Err(Ok(Error::MandateNotActive))
+    );
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&999),
+        Err(Ok(Error::MandateNotFound))
+    );
+}
+
+#[test]
+fn a_pause_that_lifts_before_the_charge_still_gets_a_notice() {
+    let w = world();
+    let (_, id, user) = noticed_mandate(&w);
+    let resume = w.env.ledger().timestamp() + 2 * MONTH;
+    w.sub.pause_until(&user, &id, &resume);
+    // Billing resumes on the pause's end date.
+    assert_eq!(w.sub.get_mandate(&id).next_charge, resume);
+
+    w.env.ledger().set_timestamp(resume - 60);
+    assert_eq!(w.sub.notify_upcoming_charge(&id), resume);
+}
+
+#[test]
+fn no_notice_while_the_merchant_has_paused_charging() {
+    let w = world();
+    let (plan_id, id, _) = noticed_mandate(&w);
+    w.registry
+        .set_plan_charges_paused(&w.merchant, &plan_id, &true);
+    let due = w.sub.get_mandate(&id).next_charge;
+    w.env.ledger().set_timestamp(due - 60);
+
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::PlanChargesPaused))
+    );
+}
+
+#[test]
+fn the_notice_reports_the_discounted_amount() {
+    let w = world();
+    let (_, id, _) = noticed_mandate(&w);
+    // 10% off the next charge.
+    w.sub.attach_discount(&w.merchant, &id, &1_000u32, &1u32);
+    let due = w.sub.get_mandate(&id).next_charge;
+    w.env.ledger().set_timestamp(due - 60);
+
+    w.sub.notify_upcoming_charge(&id);
+    assert_eq!(
+        last_event_field_i128(&w.env, "amount"),
+        Some(PRICE - PRICE / 10)
+    );
+}

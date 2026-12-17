@@ -80,6 +80,9 @@ pub enum Error {
     /// contains a character other than an ASCII letter, digit or hyphen, or
     /// appears twice on the same plan (#434).
     InvalidCategory = 1031,
+    /// `set_plan_pre_charge_notice` was given more than
+    /// `MAX_PRE_CHARGE_NOTICE_LEDGERS` (#437).
+    PreChargeNoticeTooLong = 1032,
 }
 
 impl From<Error> for ErrorCode {

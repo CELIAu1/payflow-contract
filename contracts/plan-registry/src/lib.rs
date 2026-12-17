@@ -18,6 +18,8 @@
 //! | `create_plans` | 2 (NextPlanId, SubscriptionContract) | 1 (NextPlanId) | 0 | 4–6 per plan | Batch ≤10; extends instance + persistent TTLs |
 //! | `set_plan_categories` | 0 | 0 | 1 (Plan) | 1 (Plan) | Merchant auth (#434); extends persistent TTL |
 //! | `list_plans` | 1 (NextPlanId) | 0 | ≤50 (Plan) | 0 | Scans at most `MAX_PAGE` plan IDs (#434) |
+//! | `set_plan_pre_charge_notice` | 0 | 0 | 1 (Plan) | 1 (PlanPreChargeNotice) | Merchant auth (#437) |
+//! | `pre_charge_notice_ledgers` | 0 | 0 | 2 (Plan, PlanPreChargeNotice) | 0 | Refreshes TTLs on access |
 //! | `set_plan_name` | 0 | 0 | 1 (Plan) | 1 (Plan) | Extends persistent TTL |
 //! | `set_plan_minimum_commitment` | 0 | 0 | 1 (Plan) | 1 (PlanMinimumCommitment) | Extends persistent TTL |
 //! | `plan_minimum_commitment` | 0 | 0 | 1–2 (Plan, PlanMinimumCommitment) | 0 | |
@@ -72,8 +74,8 @@ mod test_events;
 pub use error::Error;
 pub use events::{
     ContractUpgraded, PlanCategoriesSet, PlanChargesPausedChanged, PlanCreated, PlanGracePeriodSet,
-    PlanMinimumCommitmentSet, PlanOwnershipProposed, PlanRenamed, PlanStatusChanged,
-    PlanSuccessorSet, PlanTransferred, PlansCreated, ProfileUpdated,
+    PlanMinimumCommitmentSet, PlanOwnershipProposed, PlanPreChargeNoticeSet, PlanRenamed,
+    PlanStatusChanged, PlanSuccessorSet, PlanTransferred, PlansCreated, ProfileUpdated,
 };
 pub use payflow_shared::ContractHealth;
 pub use types::{DataKey, Plan, PlanChargeTerms, PlanListing, PlanParams, Profile, UpgradeRecord};
@@ -123,6 +125,11 @@ pub const MAX_BATCH_PLANS: u32 = 10;
 /// dust charges that cost more in fees than they transfer.
 pub const MIN_CHARGE_AMOUNT: i128 = payflow_shared::MIN_CHARGE_AMOUNT;
 
+/// Longest pre-charge notice window, in ledgers: 30 days at about 5 seconds
+/// a ledger (#437). Longer than any sensible reminder, short enough that a
+/// notice always refers to the next charge rather than one far in the future.
+pub const MAX_PRE_CHARGE_NOTICE_LEDGERS: u32 = 30 * DAY_IN_LEDGERS;
+
 /// Most category tags one plan may carry (#434). Bounded so a plan entry and
 /// a filtered listing stay cheap to read.
 pub const MAX_CATEGORIES: u32 = 5;
@@ -136,12 +143,12 @@ mod contract {
         contract, contractimpl, Address, BytesN, ContractExecutable, ContractHealth,
         ContractUpgraded, DataKey, Env, Error, Plan, PlanCategoriesSet, PlanChargeTerms,
         PlanChargesPausedChanged, PlanCreated, PlanGracePeriodSet, PlanListing,
-        PlanMinimumCommitmentSet, PlanOwnershipProposed, PlanParams, PlanRenamed,
-        PlanStatusChanged, PlanSuccessorSet, PlanTransferred, PlansCreated, Profile,
+        PlanMinimumCommitmentSet, PlanOwnershipProposed, PlanParams, PlanPreChargeNoticeSet,
+        PlanRenamed, PlanStatusChanged, PlanSuccessorSet, PlanTransferred, PlansCreated, Profile,
         ProfileUpdated, String, Symbol, UpgradeRecord, Vec, INSTANCE_BUMP, INSTANCE_THRESHOLD,
         MAX_BATCH_PLANS, MAX_CATEGORIES, MAX_CATEGORY_LEN, MAX_DESCRIPTION_LEN, MAX_KEEPER_BPS,
-        MAX_NAME_LEN, MAX_PAGE, MAX_REFERRAL_BPS, MAX_TERMS_LEN, MAX_URL_LEN, MIN_CHARGE_AMOUNT,
-        MIN_PERIOD, PERSIST_BUMP, PERSIST_THRESHOLD,
+        MAX_NAME_LEN, MAX_PAGE, MAX_PRE_CHARGE_NOTICE_LEDGERS, MAX_REFERRAL_BPS, MAX_TERMS_LEN,
+        MAX_URL_LEN, MIN_CHARGE_AMOUNT, MIN_PERIOD, PERSIST_BUMP, PERSIST_THRESHOLD,
     };
     use payflow_common::{load_instance_or_err, load_or_err};
 
@@ -681,6 +688,81 @@ mod contract {
                 .persistent()
                 .get(&DataKey::PlanGracePeriod(plan_id))
                 .unwrap_or(0))
+        }
+
+        /// Set how many ledgers before a charge falls due a `ChargeUpcoming`
+        /// notice may be emitted for mandates on this plan (#437), so the
+        /// backend can warn subscribers ahead of the debit. `0`, the default,
+        /// turns notices off. A ledger closes about every 5 seconds, so
+        /// `17_280` is roughly one day.
+        ///
+        /// The setting is read live by the subscription contract's
+        /// `notify_upcoming_charge` (a keeper or indexer triggers the
+        /// emission), so a change applies to every open mandate's next notice.
+        /// It never affects when or how much is charged.
+        ///
+        /// # Auth
+        /// Requires authorization from the plan's merchant.
+        ///
+        /// # Events
+        /// Emits [`PlanPreChargeNoticeSet`].
+        ///
+        /// # Errors
+        /// Returns [`Error::PreChargeNoticeTooLong`] if
+        /// `pre_charge_notice_ledgers` exceeds
+        /// [`MAX_PRE_CHARGE_NOTICE_LEDGERS`], [`Error::PlanNotFound`] if the
+        /// plan does not exist, or [`Error::NotPlanOwner`] if `merchant` does
+        /// not own it.
+        pub fn set_plan_pre_charge_notice(
+            env: Env,
+            merchant: Address,
+            plan_id: u64,
+            pre_charge_notice_ledgers: u32,
+        ) -> Result<(), Error> {
+            merchant.require_auth();
+            if pre_charge_notice_ledgers > MAX_PRE_CHARGE_NOTICE_LEDGERS {
+                return Err(Error::PreChargeNoticeTooLong);
+            }
+
+            let plan = Self::read_plan(&env, plan_id).ok_or(Error::PlanNotFound)?;
+            if plan.merchant != merchant {
+                return Err(Error::NotPlanOwner);
+            }
+
+            let key = DataKey::PlanPreChargeNotice(plan_id);
+            let p = env.storage().persistent();
+            if pre_charge_notice_ledgers == 0 {
+                p.remove(&key);
+            } else {
+                p.set(&key, &pre_charge_notice_ledgers);
+                p.extend_ttl(&key, PERSIST_THRESHOLD, PERSIST_BUMP);
+            }
+
+            PlanPreChargeNoticeSet {
+                merchant,
+                plan_id,
+                pre_charge_notice_ledgers,
+            }
+            .publish(&env);
+            Ok(())
+        }
+
+        /// The plan's pre-charge notice window in ledgers (#437); `0` means
+        /// notices are off.
+        ///
+        /// # Errors
+        /// Returns [`Error::PlanNotFound`] if the plan does not exist.
+        pub fn pre_charge_notice_ledgers(env: Env, plan_id: u64) -> Result<u32, Error> {
+            let _ = Self::read_plan(&env, plan_id).ok_or(Error::PlanNotFound)?;
+            let key = DataKey::PlanPreChargeNotice(plan_id);
+            let p = env.storage().persistent();
+            let Some(ledgers) = p.get::<_, u32>(&key) else {
+                return Ok(0);
+            };
+            // Read on every notice of a live plan: keep it from expiring
+            // while the plan is in use (#247).
+            p.extend_ttl(&key, PERSIST_THRESHOLD, PERSIST_BUMP);
+            Ok(ledgers)
         }
 
         /// Set the minimum number of billing periods a mandate must complete
