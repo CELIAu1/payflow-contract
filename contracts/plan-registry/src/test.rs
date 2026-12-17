@@ -12,18 +12,17 @@ use soroban_sdk::{
 
 /// The plan-registry wasm used as the `upgrade_wasm` target (#158).
 ///
-/// It is a published build, not a rebuild of the working tree, and a new
-/// executable is a blocking finding for the repository's malware scan, so the
-/// fixture only changes when a release ships. Its entrypoints therefore keep
-/// the argument lists they were released with: its `create_plan` stops at
-/// `max_subscribers` (no `retry_window_ledgers`) and it has no `create_plans`.
+/// A release build of this tree, refreshed whenever a stored type changes
+/// (here `Plan` gained `categories`, #434): the upgrade tests read state the
+/// working tree wrote back through the fixture's code, so the two must agree
+/// on every stored layout. Rebuild with `stellar contract build` and copy
+/// `target/wasm32v1-none/release/payflow_plan_registry.wasm`.
 const UPGRADE_WASM: &[u8] = include_bytes!("../testdata/payflow_plan_registry.wasm");
 
-/// `create_plan` as the published upgrade target declares it.
+/// `create_plan` as the upgrade target declares it.
 ///
-/// After the swap the contract runs the fixture's code, so the call has to
-/// carry the thirteen arguments that build was compiled with rather than the
-/// fourteen of the working tree.
+/// After the swap the contract runs the fixture's code, so the call is made
+/// by name with the fixture's fourteen arguments.
 fn create_plan_on_upgrade_target(
     env: &Env,
     contract: &Address,
@@ -48,6 +47,7 @@ fn create_plan_on_upgrade_target(
         0_u32.into_val(env),
         Option::<Address>::None.into_val(env),
         0_u32.into_val(env),
+        Option::<u32>::None.into_val(env),
     ];
     env.invoke_contract(contract, &Symbol::new(env, "create_plan"), args)
 }
@@ -5809,7 +5809,7 @@ fn only_the_plan_owner_can_set_categories() {
 }
 
 #[test]
-fn set_plan_categories_requires_the_merchants_signature() {
+fn set_plan_categories_requires_merchant_auth() {
     let (env, client, _) = setup();
     let merchant = Address::generate(&env);
     let token = Address::generate(&env);
@@ -6034,6 +6034,16 @@ fn only_the_plan_owner_can_set_the_pre_charge_notice() {
         client.try_set_plan_pre_charge_notice(&merchant, &999, &100),
         Err(Ok(Error::PlanNotFound))
     );
+    assert_eq!(client.pre_charge_notice_ledgers(&id), 0);
+}
+
+#[test]
+fn set_plan_pre_charge_notice_requires_merchant_auth() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
     env.set_auths(&[]);
     assert!(client
         .try_set_plan_pre_charge_notice(&merchant, &id, &100)
