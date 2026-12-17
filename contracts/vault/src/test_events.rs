@@ -162,3 +162,50 @@ fn emergency_withdraw_layout() {
         },
     );
 }
+
+#[test]
+fn delegated_deposit_layout() {
+    let env = Env::default();
+    let a = address(&env);
+    snapshot(
+        &env,
+        "delegated_deposit",
+        super::DelegatedDeposit::spec_xdr(),
+        &super::DelegatedDeposit {
+            operator: a.clone(),
+            subscriber: a.clone(),
+            token: a,
+            amount: 1_250,
+            balance: 9_750,
+        },
+    );
+}
+
+#[test]
+fn operator_set_layout() {
+    let env = Env::default();
+    let a = address(&env);
+    snapshot(
+        &env,
+        "operator_set",
+        super::OperatorSet::spec_xdr(),
+        &super::OperatorSet {
+            subscriber: a.clone(),
+            operator: Some(a),
+        },
+    );
+}
+
+#[test]
+fn min_balance_set_layout() {
+    let env = Env::default();
+    snapshot(
+        &env,
+        "min_balance_set",
+        super::MinBalanceSet::spec_xdr(),
+        &super::MinBalanceSet {
+            admin: address(&env),
+            min: 10_000,
+        },
+    );
+}
