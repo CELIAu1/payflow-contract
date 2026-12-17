@@ -10492,6 +10492,7 @@ mod deterministic_ids {
                 description: String::from_str(env, ""),
                 keeper_bps: 0,
                 category: Symbol::new(env, ""),
+                categories: soroban_sdk::Vec::new(env),
                 terms_uri: String::from_str(env, ""),
                 available_until: 0,
                 referral_bps: 0,

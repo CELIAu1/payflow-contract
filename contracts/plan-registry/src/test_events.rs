@@ -253,3 +253,22 @@ fn plan_transferred_layout() {
         },
     );
 }
+
+#[test]
+fn plan_categories_set_layout() {
+    let env = Env::default();
+    snapshot(
+        &env,
+        "plan_categories_set",
+        super::PlanCategoriesSet::spec_xdr(),
+        &super::PlanCategoriesSet {
+            merchant: address(&env),
+            plan_id: 7,
+            categories: soroban_sdk::vec![
+                &env,
+                String::from_str(&env, "saas"),
+                String::from_str(&env, "media")
+            ],
+        },
+    );
+}

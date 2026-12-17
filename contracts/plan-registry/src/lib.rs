@@ -16,6 +16,8 @@
 //! | `set_subscription_contract` | 1 (Admin) | 1 (SubscriptionContract) | 0 | 0 | Extends instance TTL |
 //! | `create_plan` | 2 (NextPlanId, SubscriptionContract) | 1 (NextPlanId) | 0 | 4–6 (Plan, 2 index slots, 2 counts) | Extends instance + persistent TTLs |
 //! | `create_plans` | 2 (NextPlanId, SubscriptionContract) | 1 (NextPlanId) | 0 | 4–6 per plan | Batch ≤10; extends instance + persistent TTLs |
+//! | `set_plan_categories` | 0 | 0 | 1 (Plan) | 1 (Plan) | Merchant auth (#434); extends persistent TTL |
+//! | `list_plans` | 1 (NextPlanId) | 0 | ≤50 (Plan) | 0 | Scans at most `MAX_PAGE` plan IDs (#434) |
 //! | `set_plan_name` | 0 | 0 | 1 (Plan) | 1 (Plan) | Extends persistent TTL |
 //! | `set_plan_minimum_commitment` | 0 | 0 | 1 (Plan) | 1 (PlanMinimumCommitment) | Extends persistent TTL |
 //! | `plan_minimum_commitment` | 0 | 0 | 1–2 (Plan, PlanMinimumCommitment) | 0 | |
@@ -69,7 +71,7 @@ mod test_events;
 
 pub use error::Error;
 pub use events::{
-    ContractUpgraded, PlanChargesPausedChanged, PlanCreated, PlanGracePeriodSet,
+    ContractUpgraded, PlanCategoriesSet, PlanChargesPausedChanged, PlanCreated, PlanGracePeriodSet,
     PlanMinimumCommitmentSet, PlanOwnershipProposed, PlanRenamed, PlanStatusChanged,
     PlanSuccessorSet, PlanTransferred, PlansCreated, ProfileUpdated,
 };
@@ -121,15 +123,23 @@ pub const MAX_BATCH_PLANS: u32 = 10;
 /// dust charges that cost more in fees than they transfer.
 pub const MIN_CHARGE_AMOUNT: i128 = payflow_shared::MIN_CHARGE_AMOUNT;
 
+/// Most category tags one plan may carry (#434). Bounded so a plan entry and
+/// a filtered listing stay cheap to read.
+pub const MAX_CATEGORIES: u32 = 5;
+
+/// Longest category tag in bytes (#434).
+pub const MAX_CATEGORY_LEN: u32 = 32;
+
 #[allow(missing_docs)]
 mod contract {
     use super::{
         contract, contractimpl, Address, BytesN, ContractExecutable, ContractHealth,
-        ContractUpgraded, DataKey, Env, Error, Plan, PlanChargeTerms, PlanChargesPausedChanged,
-        PlanCreated, PlanGracePeriodSet, PlanListing, PlanMinimumCommitmentSet,
-        PlanOwnershipProposed, PlanParams, PlanRenamed, PlanStatusChanged, PlanSuccessorSet,
-        PlanTransferred, PlansCreated, Profile, ProfileUpdated, String, Symbol, UpgradeRecord, Vec,
-        INSTANCE_BUMP, INSTANCE_THRESHOLD, MAX_BATCH_PLANS, MAX_DESCRIPTION_LEN, MAX_KEEPER_BPS,
+        ContractUpgraded, DataKey, Env, Error, Plan, PlanCategoriesSet, PlanChargeTerms,
+        PlanChargesPausedChanged, PlanCreated, PlanGracePeriodSet, PlanListing,
+        PlanMinimumCommitmentSet, PlanOwnershipProposed, PlanParams, PlanRenamed,
+        PlanStatusChanged, PlanSuccessorSet, PlanTransferred, PlansCreated, Profile,
+        ProfileUpdated, String, Symbol, UpgradeRecord, Vec, INSTANCE_BUMP, INSTANCE_THRESHOLD,
+        MAX_BATCH_PLANS, MAX_CATEGORIES, MAX_CATEGORY_LEN, MAX_DESCRIPTION_LEN, MAX_KEEPER_BPS,
         MAX_NAME_LEN, MAX_PAGE, MAX_REFERRAL_BPS, MAX_TERMS_LEN, MAX_URL_LEN, MIN_CHARGE_AMOUNT,
         MIN_PERIOD, PERSIST_BUMP, PERSIST_THRESHOLD,
     };
@@ -211,6 +221,10 @@ mod contract {
         /// mandate. It may be empty, is capped at `MAX_TERMS_LEN` bytes, and is
         /// self-declared by the merchant: the contract does not fetch or verify it.
         ///
+        /// A plan published here starts with no category tags; add them with
+        /// [`PlanRegistry::set_plan_categories`], or publish through
+        /// `create_plans`, whose `PlanParams` carry them (#434).
+        ///
         /// `retry_window_ledgers` is how long a failed charge may be retried
         /// before the subscription contract allows the failure to be marked
         /// (#343). It is frozen into each mandate at sign-up, so changing the
@@ -266,6 +280,7 @@ mod contract {
                 description,
                 keeper_bps,
                 category,
+                categories: Vec::new(&env),
                 terms_uri,
                 available_until,
                 referral_bps,
@@ -299,8 +314,9 @@ mod contract {
         /// plan in the batch.
         ///
         /// # Events
-        /// Emits one [`PlanCreated`] per plan, followed by one [`PlansCreated`]
-        /// summarising the batch.
+        /// Emits one [`PlanCreated`] per plan (followed by a
+        /// [`PlanCategoriesSet`] for each plan published with category tags),
+        /// then one [`PlansCreated`] summarising the batch.
         ///
         /// # Errors
         /// Returns [`Error::EmptyBatch`] if `plans` is empty,
@@ -399,6 +415,57 @@ mod contract {
             }
             .publish(&env);
 
+            Ok(())
+        }
+
+        /// Replace a plan's category tags (#434), for example `saas`,
+        /// `media` or `services`. Tags are discovery metadata, not billing
+        /// terms, so the merchant may retag a plan at any time; an empty list
+        /// clears them. [`PlanRegistry::list_plans`] filters on them.
+        ///
+        /// Each tag is 1 to [`MAX_CATEGORY_LEN`] bytes of ASCII letters,
+        /// digits and hyphens, and a plan carries at most [`MAX_CATEGORIES`]
+        /// distinct tags. Matching is exact and case-sensitive.
+        ///
+        /// # Auth
+        /// Requires authorization from `merchant`.
+        ///
+        /// # Events
+        /// Emits [`PlanCategoriesSet`].
+        ///
+        /// # Errors
+        /// Returns [`Error::TooManyCategories`] if more than
+        /// [`MAX_CATEGORIES`] tags are given, [`Error::InvalidCategory`] if a
+        /// tag is empty, too long, has a disallowed character or is repeated,
+        /// [`Error::PlanNotFound`] if the plan does not exist, or
+        /// [`Error::NotPlanOwner`] if `merchant` does not own it.
+        pub fn set_plan_categories(
+            env: Env,
+            merchant: Address,
+            plan_id: u64,
+            categories: Vec<String>,
+        ) -> Result<(), Error> {
+            merchant.require_auth();
+            Self::validate_categories(&categories)?;
+
+            let key = DataKey::Plan(plan_id);
+            let mut plan: Plan = Self::read_plan(&env, plan_id).ok_or(Error::PlanNotFound)?;
+            if plan.merchant != merchant {
+                return Err(Error::NotPlanOwner);
+            }
+
+            plan.categories = categories.clone();
+            env.storage().persistent().set(&key, &plan);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSIST_THRESHOLD, PERSIST_BUMP);
+
+            PlanCategoriesSet {
+                merchant,
+                plan_id,
+                categories,
+            }
+            .publish(&env);
             Ok(())
         }
 
@@ -942,6 +1009,47 @@ mod contract {
             Self::listings(&env, ids)
         }
 
+        /// Listing rows for every plan, oldest first, optionally filtered by
+        /// category tag (#434).
+        ///
+        /// Scans the plan IDs `start_id .. start_id + min(limit, MAX_PAGE)`
+        /// (IDs start at 1; a `start_id` of 0 is read as 1) and returns a row
+        /// for each existing plan in that window whose `categories` contain
+        /// `category`, or for every plan when `category` is `None`. Matching
+        /// is exact and case-sensitive. Because the window is a range of IDs,
+        /// a filtered page can hold fewer rows than `limit`, or none: page
+        /// on by calling again with `start_id + min(limit, MAX_PAGE)` until
+        /// that reaches [`PlanRegistry::next_plan_id`]. Each call reads at
+        /// most [`MAX_PAGE`] plan entries. Inactive plans are included; check
+        /// the row's `active` flag.
+        pub fn list_plans(
+            env: Env,
+            start_id: u64,
+            limit: u32,
+            category: Option<String>,
+        ) -> Vec<PlanListing> {
+            let mut out = Vec::new(&env);
+            let Ok(next_id) = Self::read_next_plan_id(&env) else {
+                return out;
+            };
+            let start = start_id.max(1);
+            let end = start
+                .saturating_add(u64::from(limit.min(MAX_PAGE)))
+                .min(next_id);
+            for id in start..end {
+                let Some(plan) = Self::read_plan(&env, id) else {
+                    continue;
+                };
+                if let Some(wanted) = &category {
+                    if !plan.categories.iter().any(|c| &c == wanted) {
+                        continue;
+                    }
+                }
+                out.push_back(Self::listing(plan));
+            }
+            out
+        }
+
         /// Listing rows for the plans accepting `token`, in the same order and
         /// paging as [`token_plans`](Self::token_plans) (#288).
         pub fn token_plan_listings(
@@ -1161,18 +1269,53 @@ mod contract {
             let mut out = Vec::new(env);
             for id in ids.iter() {
                 if let Some(plan) = Self::read_plan(env, id) {
-                    out.push_back(PlanListing {
-                        id: plan.id,
-                        merchant: plan.merchant,
-                        name: plan.name,
-                        accepted_tokens: plan.accepted_tokens,
-                        amount: plan.amount,
-                        period: plan.period,
-                        active: plan.active,
-                    });
+                    out.push_back(Self::listing(plan));
                 }
             }
             out
+        }
+
+        fn listing(plan: Plan) -> PlanListing {
+            PlanListing {
+                id: plan.id,
+                merchant: plan.merchant,
+                name: plan.name,
+                accepted_tokens: plan.accepted_tokens,
+                amount: plan.amount,
+                period: plan.period,
+                active: plan.active,
+                categories: plan.categories,
+            }
+        }
+
+        /// Validate a plan's category tags (#434): at most `MAX_CATEGORIES`,
+        /// each 1 to `MAX_CATEGORY_LEN` bytes of `[A-Za-z0-9-]`, no repeats.
+        fn validate_categories(categories: &Vec<String>) -> Result<(), Error> {
+            if categories.len() > MAX_CATEGORIES {
+                return Err(Error::TooManyCategories);
+            }
+            let mut buf = [0u8; MAX_CATEGORY_LEN as usize];
+            for i in 0..categories.len() {
+                let tag = categories.get_unchecked(i);
+                let len = tag.len();
+                if len == 0 || len > MAX_CATEGORY_LEN {
+                    return Err(Error::InvalidCategory);
+                }
+                let bytes = &mut buf[..len as usize];
+                tag.copy_into_slice(bytes);
+                if !bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                {
+                    return Err(Error::InvalidCategory);
+                }
+                for j in 0..i {
+                    if categories.get_unchecked(j) == tag {
+                        return Err(Error::InvalidCategory);
+                    }
+                }
+            }
+            Ok(())
         }
 
         /// Read a plan and refresh its TTL when it is close to expiry (#247).
@@ -1242,6 +1385,7 @@ mod contract {
             if params.referral_bps > MAX_REFERRAL_BPS {
                 return Err(Error::ReferralBpsTooHigh);
             }
+            Self::validate_categories(&params.categories)?;
             if params.accepted_tokens.is_empty() {
                 return Err(Error::InvalidAcceptedTokens);
             }
@@ -1286,6 +1430,7 @@ mod contract {
                 keeper_bps: params.keeper_bps,
                 referral_bps: params.referral_bps,
                 category: params.category.clone(),
+                categories: params.categories.clone(),
                 successor_id: 0,
                 terms_uri: params.terms_uri.clone(),
                 available_until: params.available_until,
@@ -1336,6 +1481,17 @@ mod contract {
                 retry_window_ledgers: params.retry_window_ledgers,
             }
             .publish(env);
+
+            // Tags are announced separately so `PlanCreated` keeps its layout
+            // and untagged plans cost no extra event (#434).
+            if !params.categories.is_empty() {
+                PlanCategoriesSet {
+                    merchant: merchant.clone(),
+                    plan_id: id,
+                    categories: params.categories.clone(),
+                }
+                .publish(env);
+            }
         }
 
         /// Append `plan_id` to `merchant`'s plan index, recording the plan's
